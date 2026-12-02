@@ -1,6 +1,6 @@
 # Workpaper PDF
 
-A fast PDF app for audit workpapers. Opens in a blink, no account, no auto-updates, no background services.
+A fast PDF app for audit workpapers. Opens in a blink, no account, no background services.
 
 **This is build 8**, which adds Prepared by and Reviewed by sign-off stamps. Build 7 brought a fresh look: a clean toolbar, rounded tabs, a start screen with your recent
 files, and light and dark themes. It views, searches and prints PDFs, organizes pages, adds tickmarks and
@@ -12,13 +12,18 @@ Menu > Help > Quick guide opens this guide.
 
 ## Install
 
+**From the Microsoft Store (recommended).** Open the Store link Michael sends you and click **Get** (or **Install**).
+Microsoft signs the Store copy, so it installs on PCs with **Smart App Control** turned on, with no warning screens.
+The Store keeps it up to date. The app is hidden from Store search, so use the link.
+
+**With the installer (only if the Store isn't an option).** Smart App Control blocks this installer, because it isn't signed.
 1. Run **WorkpaperPDF-Setup.exe** from the link Michael sends you.
-2. Windows will warn you the first time, because the app isn't from a big-name publisher.
-   On the blue **"Windows protected your PC"** screen, click **More info**, then **Run anyway**.
+2. On the blue **"Windows protected your PC"** screen, click **More info**, then **Run anyway**.
    You only do this once per version.
 3. Follow the installer. It installs just for you, so it doesn't need admin rights.
 
-If your antivirus or IT blocks it, ask Michael. Only run installers from the firm's own link.
+Use one or the other. If you switch to the Store copy, uninstall the installer copy in Settings > Apps first.
+If your antivirus or IT blocks it, ask Michael. Only install from the firm's own link.
 
 To make Workpaper PDF your default PDF app: in the app choose **Help > Make Workpaper PDF the default PDF app**
 and set .pdf on the Windows page that opens. Or right-click any PDF, choose **Open with > Choose another app**,
