@@ -38,6 +38,7 @@
 #include "theme.h"
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <appmodel.h>
 
 #define APP_NAME L"Workpaper PDF"
 #define APP_VERSION L"0.8.0 (build 8)"
@@ -4345,9 +4346,17 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                            L"(If it isn't listed, choose \u201CChoose an app on your PC\u201D, or right-click any PDF > Open with > "
                            L"Choose another app > Workpaper PDF > Always.)",
                         APP_NAME, MB_ICONINFORMATION);
-            if ((INT_PTR)ShellExecuteW(h, L"open", L"ms-settings:defaultapps?registeredAppUser=Workpaper%20PDF", nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+        {
+            // The Store (MSIX) copy is registered by its app ID; the installer copy by its registered name.
+            std::wstring page = L"ms-settings:defaultapps?registeredAppUser=Workpaper%20PDF";
+            wchar_t aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH];
+            UINT32 len = APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+            if (GetCurrentApplicationUserModelId(&len, aumid) == ERROR_SUCCESS)
+                page = std::wstring(L"ms-settings:defaultapps?registeredAUMID=") + aumid;
+            if ((INT_PTR)ShellExecuteW(h, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32)
                 ShellExecuteW(h, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
             break;
+        }
         case ID_FIND: SetFocus(g_findEdit); SendMessageW(g_findEdit, EM_SETSEL, 0, -1); break;
         case ID_MENU: ShowAppMenu(); break;
         case ID_THEME_SYS: case ID_THEME_LIGHT: case ID_THEME_DARK:

@@ -1,0 +1,6 @@
+{
+  "_comment": "Copy these three values from Partner Center > Workpaper PDF > Product management > Product identity. Until they are filled in, the build makes only a test package, not the Store upload.",
+  "IdentityName": "PASTE-Package/Identity/Name",
+  "Publisher": "PASTE-Package/Identity/Publisher",
+  "PublisherDisplayName": "PASTE-Package/Properties/PublisherDisplayName"
+}

@@ -100,6 +100,30 @@ jobs:
           Shot @('--theme', 'dark', "`"$PWD\tests\sample-60-pages.pdf`"") 'screenshot-dark.png'
           Shot @('--theme', 'light') 'screenshot-start.png'
 
+      - name: Store screenshots (1920x1080)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # The Store needs screenshots of at least 1366x768; the runner's screen starts at 1024x768.
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Write-Host "Screen is now $($b.Width)x$($b.Height)"
+          if ($b.Width -lt 1366) { throw "could not raise the screen resolution" }
+          New-Item -ItemType Directory -Force dist\store | Out-Null
+          $n = 0
+          foreach ($args2 in @(@('--theme', 'light', "`"$PWD\tests\sample-60-pages.pdf`""), @('--theme', 'dark', "`"$PWD\tests\sample-60-pages.pdf`""), @('--theme', 'light'))) {
+            $n++
+            $p = Start-Process build\Release\WorkpaperPDF.exe -ArgumentList $args2 -WindowStyle Maximized -PassThru
+            Start-Sleep -Seconds 6
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD\dist\store\store-screenshot-$n.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            Stop-Process -Id $p.Id
+            Start-Sleep -Seconds 2
+          }
+          Compress-Archive -Path dist\store\* -DestinationPath dist\store-screenshots.zip -Force
+
       - name: Package
         shell: pwsh
         run: |
@@ -114,12 +138,42 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
           Get-ChildItem dist
 
+      - name: MSIX package (Microsoft Store)
+        shell: pwsh
+        run: tools\make_msix.ps1
+
+      - name: MSIX install check
+        shell: pwsh
+        run: |
+          # Installs the test-signed package the way the Store would, starts it, and takes a screenshot.
+          Import-Certificate -FilePath dist\WorkpaperPDF-Test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Add-AppxPackage -Path dist\WorkpaperPDF-Test.msix
+          $pkg = Get-AppxPackage -Name WorkpaperPDF.Test
+          if (-not $pkg) { throw "the MSIX package did not install" }
+          Write-Host "Installed $($pkg.PackageFullName) to $($pkg.InstallLocation)"
+          Start-Process explorer.exe "shell:AppsFolder\$($pkg.PackageFamilyName)!WorkpaperPDF"
+          Start-Sleep -Seconds 8
+          $p = Get-Process WorkpaperPDF -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*WindowsApps*" }
+          if (-not $p) { throw "the packaged app did not start" }
+          Write-Host "Packaged app running from $($p[0].Path)"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\dist\screenshot-msix.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $p | Stop-Process
+          Remove-AppxPackage $pkg.PackageFullName
+          "## MSIX" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "- Test package installed and started from $($p[0].Path)" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "- Store upload package built: $((Get-Content dist\msix-status.txt) -eq 'store=1')" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+
       - uses: actions/upload-artifact@v4
         with:
           name: WorkpaperPDF
           path: |
             workpaper-pdf/dist/WorkpaperPDF-Setup.exe
             workpaper-pdf/dist/WorkpaperPDF-portable.zip
+            workpaper-pdf/dist/*.msix
             workpaper-pdf/dist/screenshot*.png
             workpaper-pdf/speed.txt
             workpaper-pdf/convtest/out.pdf
@@ -132,4 +186,5 @@ jobs:
           $tag = "workpaper-pdf-latest"
           gh release delete $tag --yes --cleanup-tag 2>$null
           $notes = "Latest build of Workpaper PDF from branch $env:GITHUB_REF_NAME ($env:GITHUB_SHA).`n`nSpeed check:`n" + ((Get-Content speed.txt) -join "`n")
-          gh release create $tag dist\WorkpaperPDF-Setup.exe dist\WorkpaperPDF-portable.zip dist\screenshot.png dist\screenshot-dark.png dist\screenshot-start.png speed.txt --title "Workpaper PDF (latest build)" --notes $notes --target $env:GITHUB_SHA --prerelease
+          $store = @(Get-ChildItem dist\WorkpaperPDF-Store.msix, dist\store-screenshots.zip -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          gh release create $tag dist\WorkpaperPDF-Setup.exe dist\WorkpaperPDF-portable.zip dist\screenshot.png dist\screenshot-dark.png dist\screenshot-start.png dist\screenshot-msix.png speed.txt $store --title "Workpaper PDF (latest build)" --notes $notes --target $env:GITHUB_SHA --prerelease
