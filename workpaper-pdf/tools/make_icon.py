@@ -16,7 +16,8 @@ def draw(size):
     d.line([(86*s, 172*s), (116*s, 200*s), (176*s, 140*s)], fill=(214, 40, 40, 255), width=w, joint="curve")
     return im
 
-out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "res", "app.ico")
-big = draw(256)
-big.save(out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-print("wrote", out)
+if __name__ == "__main__":
+    out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "res", "app.ico")
+    big = draw(256)
+    big.save(out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    print("wrote", out)
