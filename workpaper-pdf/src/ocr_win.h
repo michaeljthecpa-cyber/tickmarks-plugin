@@ -15,6 +15,9 @@ struct EngineInfo {
 
 // Run these on a worker thread: they block, and they set up their own apartment.
 EngineInfo QueryEngine();
+
+// Optional progress notes for the command-line check.
+extern void (*g_trace)(const char*);
 // `angle`, when given, receives the skew Windows measured on the scan, in degrees.
 bool Recognize(const PageImage& img, std::vector<Line>& lines, std::wstring& error, double* angle = nullptr);
 

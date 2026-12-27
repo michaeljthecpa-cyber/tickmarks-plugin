@@ -4792,6 +4792,9 @@ static int RunOcrCommand(int argc, LPWSTR* argv) {
     FILE* fp = _wfopen((std::wstring(argv[3]) + L".log").c_str(), L"w");
     if (!fp) return 1;
     setvbuf(fp, nullptr, _IONBF, 0);  // keep every line even if something goes wrong part way
+    static FILE* traceFile;
+    traceFile = fp;
+    ocr::g_trace = [](const char* m) { fprintf(traceFile, "trace=%s\n", m); };
     bool ok = doc.Open(argv[2], err);
     fprintf(fp, "opened=%d\n", ok ? 1 : 0);
     ocr::EngineInfo info;

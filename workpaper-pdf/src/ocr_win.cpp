@@ -19,7 +19,11 @@ using winrt::Windows::Storage::Streams::DataWriter;
 
 namespace ocr {
 
+void (*g_trace)(const char*) = nullptr;
+
 namespace {
+
+void Trace(const char* s) { if (g_trace) g_trace(s); }
 
 // Each call runs on its own worker thread, in the multithreaded apartment.
 struct Apartment {
@@ -62,18 +66,22 @@ bool Recognize(const PageImage& img, std::vector<Line>& lines, std::wstring& err
     Apartment apt;
     lines.clear();
     try {
+        Trace("engine");
         OcrEngine engine = MakeEngine();
         if (!engine) {
             error = L"Windows has no text recognition language installed.";
             return false;
         }
         // Tightly packed BGRA rows, as SoftwareBitmap expects.
+        Trace("buffer");
         DataWriter dw;
         for (int y = 0; y < img.height; y++)
             dw.WriteBytes(array_view<const uint8_t>(img.bgra.data() + (size_t)y * img.stride, (uint32_t)img.width * 4));
         SoftwareBitmap bmp = SoftwareBitmap::CreateCopyFromBuffer(dw.DetachBuffer(), BitmapPixelFormat::Bgra8, img.width,
                                                                   img.height, BitmapAlphaMode::Premultiplied);
+        Trace("recognize");
         OcrResult result = engine.RecognizeAsync(bmp).get();
+        Trace("result");
         // On a skewed scan Windows reads a straightened copy of the image and gives word boxes in that
         // copy's coordinates; turn each box's centre back onto the original image.
         double angle = 0;
@@ -81,6 +89,7 @@ bool Recognize(const PageImage& img, std::vector<Line>& lines, std::wstring& err
         if (angleOut) *angleOut = angle * 180.0 / 3.14159265358979323846;
         double cs = std::cos(angle), sn = std::sin(angle), cx = img.width / 2.0, cy = img.height / 2.0;
         bool turn = std::fabs(angle) > 1e-4;
+        Trace("lines");
         for (auto const& ol : result.Lines()) {
             Line line;
             for (auto const& ow : ol.Words()) {
@@ -101,6 +110,7 @@ bool Recognize(const PageImage& img, std::vector<Line>& lines, std::wstring& err
             }
             if (!line.empty()) lines.push_back(std::move(line));
         }
+        Trace("done");
         return true;
     } catch (hresult_error const& e) {
         error = e.message().c_str();
