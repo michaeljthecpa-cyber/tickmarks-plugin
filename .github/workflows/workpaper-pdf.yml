@@ -70,7 +70,6 @@ jobs:
           if (-not (Select-String -Path convtest\check.txt -Pattern '^pages=66$' -Quiet)) { throw "wrong page count after conversion" }
 
       - name: OCR check (scanned pages)
-        continue-on-error: true
         shell: pwsh
         run: |
           # Windows' text recognition for English; Windows 11 PCs with English have it already.
@@ -153,6 +152,23 @@ jobs:
           Shot @('--theme', 'dark', "`"$PWD\tests\sample-60-pages.pdf`"") 'screenshot-dark.png'
           Shot @('--theme', 'light') 'screenshot-start.png'
           if (Test-Path ocrtest\straight.pdf) { Shot @('--theme', 'light', "`"$PWD\ocrtest\straight.pdf`"") 'screenshot-scan.png' }
+          # Read text from inside the app: Ctrl+Shift+O, then the result message.
+          if (Test-Path ocrtest\skewed.pdf) {
+            $p = Start-Process build\Release\WorkpaperPDF.exe -ArgumentList '--theme', 'light', "`"$PWD\ocrtest\skewed.pdf`"" -WindowStyle Maximized -PassThru
+            Start-Sleep -Seconds 5
+            $ws = New-Object -ComObject WScript.Shell
+            $null = $ws.AppActivate($p.Id)
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.SendKeys]::SendWait("^+o")
+            Start-Sleep -Seconds 12
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD\dist\screenshot-ocr-done.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            if ($p.HasExited) { throw "the app closed during OCR (exit code $($p.ExitCode))" }
+            Stop-Process -Id $p.Id
+            Start-Sleep -Seconds 2
+          }
 
       - name: Store screenshots (1920x1080)
         continue-on-error: true
@@ -240,6 +256,6 @@ jobs:
           $tag = "workpaper-pdf-latest"
           gh release delete $tag --yes --cleanup-tag 2>$null
           $notes = "Latest build of Workpaper PDF from branch $env:GITHUB_REF_NAME ($env:GITHUB_SHA).`n`nSpeed check:`n" + ((Get-Content speed.txt) -join "`n")
-          $scan = @(Get-ChildItem dist\screenshot-scan.png, ocrtest\skewed.pdf, ocrtest\skewed-ocr.pdf -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          $scan = @(Get-ChildItem dist\screenshot-scan.png, dist\screenshot-ocr-done.png, ocrtest\skewed.pdf, ocrtest\skewed-ocr.pdf -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
           $store = @(Get-ChildItem dist\WorkpaperPDF-Store.msix, dist\store-screenshots.zip -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
           gh release create $tag dist\WorkpaperPDF-Setup.exe dist\WorkpaperPDF-portable.zip dist\screenshot.png dist\screenshot-dark.png dist\screenshot-start.png dist\screenshot-msix.png speed.txt $store $scan --title "Workpaper PDF (latest build)" --notes $notes --target $env:GITHUB_SHA --prerelease
