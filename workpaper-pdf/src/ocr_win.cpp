@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <roapi.h>
+#include <combaseapi.h>
 #include <unknwn.h>
 #include <cmath>
 #include <winrt/Windows.Foundation.h>
@@ -25,10 +26,20 @@ namespace {
 
 void Trace(const char* s) { if (g_trace) g_trace(s); }
 
-// Each call runs on its own worker thread, in the multithreaded apartment.
+// Each call runs on its own worker thread, in the multithreaded apartment. The apartment is kept alive for
+// the life of the app: C++/WinRT caches the Windows objects it creates, and they would go stale if the
+// apartment closed when a worker thread ends.
 struct Apartment {
     bool mine;
-    Apartment() : mine(SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED))) {}
+    Apartment() {
+        static CO_MTA_USAGE_COOKIE keep = [] {
+            CO_MTA_USAGE_COOKIE c = nullptr;
+            CoIncrementMTAUsage(&c);
+            return c;
+        }();
+        (void)keep;
+        mine = SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED));
+    }
     ~Apartment() { if (mine) RoUninitialize(); }
 };
 
