@@ -42,6 +42,9 @@ No installer? The zip version runs without installing: unzip it anywhere and run
 - **Start screen:** with no file open, the app shows your recent files. Click one to reopen it.
 - **Menu:** the button at the far left of the toolbar (or Alt / F10) holds every command: File, Edit, View,
   Pages, Marks and Help. Hover any toolbar button to see what it does and its shortcut.
+- **Toolbar tools:** buttons for Highlight, Add text and Edit text sit next to Undo / Redo, and Rotate left /
+  Rotate right sit on the right. The button of the tool you're using stays lit. Shortcuts still work (H, T, E,
+  Ctrl+Shift+R, Ctrl+R). On a narrow window, Print, Insert, Delete and the page arrows move into the menu.
 - **Zoom menu:** click the zoom percentage in the toolbar to pick a size, fit width or fit page.
 - **Light or dark:** Menu > View > Theme. **Match Windows** (the default) follows your Windows setting.
 
@@ -69,7 +72,8 @@ Work in the thumbnail strip on the left (F4 shows or hides it; pick **Pages** at
   text (.txt, .csv) and image files (.png, .gif, .jpg, .bmp, .tif) all become PDF pages.
   Dropping them on the page area adds them after the current page. With nothing open, they start a new document.
   Word files are converted by the copy of Microsoft Word on your computer, so they look exactly as in Word.
-- **Delete:** press Del (or the Delete button). **Duplicate:** Ctrl+D. **Rotate:** Ctrl+R right, Ctrl+Shift+R left.
+- **Delete:** press Del (or the Delete button). **Duplicate:** Ctrl+D. **Rotate:** the Rotate left / Rotate right
+  toolbar buttons, or Ctrl+R right and Ctrl+Shift+R left. They turn the current page, or every page selected in the side pane.
 - **Right-click** a thumbnail for more: insert blank page, insert from files, save pages as a new PDF.
 - **Undo** anything with Ctrl+Z (redo with Ctrl+Y). Nothing changes on disk until you **Save** (Ctrl+S).
   A `*` next to the file name means there are unsaved changes.
@@ -107,10 +111,24 @@ Open the **Marks** pane on the right with the **Marks** button or F6.
 - Where possible the change is made in the PDF itself, in the original font. When that can't be done
   (some fonts only carry the letters already used), the old text is covered with white and retyped in the
   closest standard font, sized to match. Either way, Ctrl+Z undoes it.
-- Text in a scanned page is a picture, not real text, so it can't be retyped. Use Add text to write the correction next to it.
+- Text in a scanned page is a picture until you run **Read text** (below). After that, Edit text works on it too: the
+  old words are covered with white and your text is typed on top.
 - **Whole paragraphs:** under **Edit text picks** in the Marks pane, choose **A paragraph**. Pointing now outlines
   the whole paragraph; click it, retype, press Enter, and the lines re-wrap to the paragraph's width at the same
   spacing. If your new text is longer, check it doesn't run into what's below (Ctrl+Z undoes).
+
+## Scanned pages (Read text / OCR)
+
+- A scan or a photo of a page is just a picture, so you can't search, highlight, copy or edit its words. When the page
+  you're on is a scan, the status bar says so and the **Read text** button (the scanner icon on the right of the toolbar) lights up.
+- Click **Read text** (or Ctrl+Shift+O, or Menu > Pages > Read text on scanned pages). The app reads every scanned page
+  in the file and lays the words invisibly over the picture. The pages look exactly the same, but now Search,
+  Highlight, copy and Edit text all work. Pages that already have real text are skipped. Press Esc to stop part way.
+- It uses the text recognition built into Windows 10 and 11, so nothing goes over the internet and nothing extra is
+  installed. It reads in your Windows language. If Windows doesn't have it, the app tells you how to add it
+  (Settings > Time & language > Language & region > your language > Language options > Optical character recognition).
+- Save afterwards to keep the text in the file. Ctrl+Z takes it out again.
+- Small, faint or handwritten text may be misread, so check amounts before you rely on them.
 
 ## Uninstall
 
