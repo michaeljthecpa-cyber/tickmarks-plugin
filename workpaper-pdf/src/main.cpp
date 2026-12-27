@@ -32,6 +32,10 @@
 #include "fpdf_edit.h"
 #include "textedit.h"
 #include "find.h"
+#include "ocr.h"
+#include "ocr_win.h"
+#include <atomic>
+#include <thread>
 #include <shlobj.h>
 #include <functional>
 #include "resource.h"
@@ -41,7 +45,7 @@
 #include <appmodel.h>
 
 #define APP_NAME L"Workpaper PDF"
-#define APP_VERSION L"0.8.0 (build 8)"
+#define APP_VERSION L"0.9.0 (build 9)"
 static const wchar_t* kMainClass = L"WorkpaperPDFMain";
 static const wchar_t* kViewClass = L"WorkpaperPDFView";
 static const wchar_t* kThumbClass = L"WorkpaperPDFThumbs";
@@ -57,7 +61,7 @@ enum {
     ID_ABOUT, ID_SHORTCUTS, ID_SAVE, ID_SAVEAS, ID_UNDO, ID_REDO, ID_ROTR, ID_ROTL, ID_DUP, ID_DEL,
     ID_INSERTFILE, ID_INSERTBLANK, ID_EXTRACT, ID_SELECTALL, ID_MARKSPANE, ID_TOOL_HAND, ID_TOOL_SELECT,
     ID_TOOL_TICK, ID_TOOL_NUMBER, ID_TOOL_LETTER, ID_TOOL_HIGHLIGHT, ID_TOOL_NOTE, ID_TOOL_BOX, ID_TOOL_OVAL, ID_TOOL_PEN, ID_TOOL_ADDTEXT, ID_TOOL_EDITTEXT,
-    ID_AUTOINC, ID_DELANNOT, ID_FIND, ID_FINDNEXT, ID_FINDPREV, ID_PRINT, ID_PRINTCLEAN, ID_SIDE_PAGES, ID_SIDE_OUTLINE, ID_SIDE_COMMENTS, ID_GUIDE, ID_DEFAULTAPP, ID_EDITLINE, ID_EDITPARA, ID_MENU, ID_THEME_SYS, ID_THEME_LIGHT, ID_THEME_DARK, ID_ZOOMMENU, ID_TOOL_PREPARED, ID_TOOL_REVIEWED, ID_SIGNNAME, ID_ZOOMPRESET,
+    ID_AUTOINC, ID_DELANNOT, ID_FIND, ID_FINDNEXT, ID_FINDPREV, ID_PRINT, ID_PRINTCLEAN, ID_SIDE_PAGES, ID_SIDE_OUTLINE, ID_SIDE_COMMENTS, ID_GUIDE, ID_DEFAULTAPP, ID_EDITLINE, ID_EDITPARA, ID_MENU, ID_THEME_SYS, ID_THEME_LIGHT, ID_THEME_DARK, ID_ZOOMMENU, ID_TOOL_PREPARED, ID_TOOL_REVIEWED, ID_SIGNNAME, ID_OCR, ID_ZOOMPRESET,
     ID_ZOOMPRESET_LAST = ID_ZOOMPRESET + 20, ID_PAGEEDIT = 300, ID_TABS = 301, ID_STATUS = 302, ID_FINDEDIT = 303, ID_NAVLIST = 304,
 };
 #define WM_APP_RENDER (WM_APP + 1)
@@ -101,6 +105,7 @@ struct Tab {
     int gen = 1;        // bumps on every change, for auto-recovery
     int recGen = 0;     // generation last written to the recovery folder
     std::wstring recId; // name of this tab's recovery copy
+    std::vector<signed char> scanned;  // per page: 1 looks like a scan (no text yet), 0 has text, -1 not checked
 
     ~Tab() {
         for (auto& c : cache) if (c.bmp) DeleteObject(c.bmp);
@@ -353,6 +358,18 @@ static void EnsureThumbVisible(Tab* t, int page) {
     t->thumbScroll = std::clamp(t->thumbScroll, 0, std::max(0, t->thumbTotal - (int)rc.bottom));
 }
 
+// True when the page has no text yet, like a scan or a photo: OCR would make it searchable and editable.
+static bool IsScannedPage(Tab* t, int page) {
+    if (!t || page < 0 || page >= t->pdf.PageCount()) return false;
+    if ((int)t->scanned.size() != t->pdf.PageCount()) t->scanned.assign(t->pdf.PageCount(), -1);
+    if (t->scanned[page] < 0) {
+        FPDF_PAGE p = FPDF_LoadPage(t->pdf.Handle(), page);
+        t->scanned[page] = p && ocr::NeedsOcr(p) ? 1 : 0;
+        if (p) FPDF_ClosePage(p);
+    }
+    return t->scanned[page] == 1;
+}
+
 static void UpdateStatus() {
     Tab* t = Cur();
     wchar_t buf[512];
@@ -365,7 +382,9 @@ static void UpdateStatus() {
         return;
     }
     int page = CurrentPage(t);
-    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)(L"  " + (t->pdf.Path().empty() ? t->pdf.Title() : t->pdf.Path())).c_str());
+    std::wstring where = L"  " + (t->pdf.Path().empty() ? t->pdf.Title() : t->pdf.Path());
+    if (IsScannedPage(t, page)) where = L"  This page is a scan. Click Read text (the scan button on the toolbar) to search, highlight and edit it.";
+    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)where.c_str());
     swprintf(buf, 512, L"Page %d of %d", page + 1, t->pdf.PageCount());
     SendMessageW(g_status, SB_SETTEXTW, 1, (LPARAM)buf);
     swprintf(buf, 512, L"%d%%", (int)lround(t->zoom * 100));
@@ -805,6 +824,7 @@ static void ClearRenders(Tab* t) {
     for (auto& b : t->thumb) { if (b) DeleteObject(b); b = nullptr; }
     t->cache.clear();
     t->thumb.clear();
+    t->scanned.clear();
 }
 
 static void SearchChanged();
@@ -892,6 +912,106 @@ static void RotateSel(Tab* t, int q) {
     auto pages = TargetPages(t);
     ops::RotatePages(t->pdf.Handle(), pages, q);
     AfterEdit(t, -1);
+}
+
+// ---------------------------------------------------------------- OCR (read text on scanned pages)
+
+static bool g_busy = false;  // OCR is running: the window paints, but the document can't be changed
+
+// Runs `fn` on a worker thread while the window keeps painting. Mouse and keyboard input is held back so
+// nothing changes the document meanwhile; Esc sets *cancel.
+static void RunOnWorker(const std::function<void()>& fn, std::atomic<bool>* cancel) {
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread th([&] { fn(); SetEvent(done); });
+    bool quit = false;
+    int quitCode = 0;
+    while (!quit && MsgWaitForMultipleObjects(1, &done, FALSE, INFINITE, QS_ALLINPUT) != WAIT_OBJECT_0) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { quit = true; quitCode = (int)msg.wParam; break; }
+            bool input = (msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST) ||
+                         (msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST) ||
+                         (msg.message >= WM_NCMOUSEMOVE && msg.message <= WM_NCXBUTTONDBLCLK);
+            if (input) {
+                if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && cancel) *cancel = true;
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    th.join();
+    CloseHandle(done);
+    if (quit) PostQuitMessage(quitCode);
+}
+
+static void CommitText(bool cancel);
+
+static void RunOcr(Tab* t) {
+    if (!t || g_busy) return;
+    CommitText(false);
+    std::vector<int> pages;
+    for (int i = 0; i < t->pdf.PageCount(); i++)
+        if (IsScannedPage(t, i)) pages.push_back(i);
+    if (pages.empty()) {
+        MessageBoxW(g_main, L"Every page already has text you can search, highlight and edit, so there is nothing to read.",
+                    L"Read text", MB_ICONINFORMATION);
+        return;
+    }
+    g_busy = true;
+    SetStatusText(L"Starting Windows text recognition...");
+    ocr::EngineInfo info;
+    RunOnWorker([&] { info = ocr::QueryEngine(); }, nullptr);
+    if (!info.ok) {
+        g_busy = false;
+        SetStatusText(nullptr);
+        MessageBoxW(g_main,
+                    L"Windows' text recognition isn't installed on this PC, so the scan can't be read yet.\n\n"
+                    L"To add it: open Settings > Time & language > Language & region. Next to your language (for example "
+                    L"English (United States)) click the three dots > Language options, and under Language features "
+                    L"install Optical character recognition. Then try Read text again.",
+                    L"Read text", MB_ICONWARNING);
+        return;
+    }
+    if (!Checkpoint(t)) { g_busy = false; SetStatusText(nullptr); return; }
+    std::atomic<bool> cancel{false};
+    int words = 0, done = 0;
+    std::wstring error;
+    for (size_t k = 0; k < pages.size() && !cancel; k++) {
+        wchar_t msg[200];
+        swprintf(msg, 200, L"Reading text on page %d (%d of %d)... Press Esc to stop.", pages[k] + 1, (int)k + 1, (int)pages.size());
+        SetStatusText(msg);
+        FPDF_PAGE p = FPDF_LoadPage(t->pdf.Handle(), pages[k]);
+        if (!p) continue;
+        ocr::PageImage img;
+        // 300 dpi reads small print in bank statements well; the engine has a size limit.
+        if (ocr::Render(p, 300, info.maxSide > 0 ? info.maxSide : 4000, img)) {
+            std::vector<ocr::Line> lines;
+            bool ok = false;
+            RunOnWorker([&] { ok = ocr::Recognize(img, lines, error); }, &cancel);
+            if (!ok) { FPDF_ClosePage(p); break; }
+            words += ocr::AddTextLayer(t->pdf.Handle(), p, img, lines);
+            done++;
+        }
+        FPDF_ClosePage(p);
+    }
+    g_busy = false;
+    if (words == 0) t->undo.pop_back();  // nothing changed: drop the undo point
+    else AfterEdit(t, -1);
+    SetStatusText(nullptr);
+    std::wstring msg;
+    if (!error.empty() && words == 0) {
+        msg = L"Windows couldn't read the text on this scan.\n\n" + error;
+    } else if (words == 0) {
+        msg = cancel ? L"Stopped. No text was added." : L"No text was found on the scanned pages. They may be photos or blank.";
+    } else {
+        msg = L"Read " + std::to_wstring(words) + L" words on " + std::to_wstring(done) + (done == 1 ? L" page" : L" pages") +
+              L" (" + info.language + L").\n\nYou can now search, highlight, copy and edit the text. The pages look exactly the same. "
+              L"Save to keep the text in the file; Undo (Ctrl+Z) takes it out again.";
+        if (cancel) msg = L"Stopped early. " + msg;
+        if (!error.empty()) msg += L"\n\nSome pages couldn't be read: " + error;
+    }
+    MessageBoxW(g_main, msg.c_str(), L"Read text", words ? MB_ICONINFORMATION : MB_ICONWARNING);
 }
 
 static void DeleteSel(Tab* t) {
@@ -1249,6 +1369,7 @@ static void SetTool(int tool) {
     g_ms.tool = tool;
     if (tool != kSelect) ClearSelection();
     InvalidateRect(g_marks, nullptr, FALSE);
+    InvalidateRect(g_tool, nullptr, FALSE);
     static const wchar_t* hints[kToolCount] = {
         L"Hand: drag to move around the page.",
         L"Select: click a mark or comment to select it. Drag to move it, drag a corner to resize, Del to delete, double-click a note to edit.",
@@ -3731,6 +3852,7 @@ struct ToolButton {
     int align;           // 0 left, 1 centre, 2 right
     RECT rc;
     float hover;         // 0..1, animated
+    bool hidden;         // left out when the window is too narrow for every button
 };
 static ToolButton g_buttons[] = {
     {ID_MENU, L"\xE700", L"Menu (Alt)", 0, {}, 0},
@@ -3741,6 +3863,10 @@ static ToolButton g_buttons[] = {
     {-1, nullptr, nullptr, 0, {}, 0},
     {ID_UNDO, L"\xE7A7", L"Undo (Ctrl+Z)", 0, {}, 0},
     {ID_REDO, L"\xE7A6", L"Redo (Ctrl+Y)", 0, {}, 0},
+    {-1, nullptr, nullptr, 0, {}, 0},
+    {ID_TOOL_HIGHLIGHT, L"\xE7E6", L"Highlight text: drag across it (H)", 0, {}, 0},
+    {ID_TOOL_ADDTEXT, L"\xE8D2", L"Add text: click the page and type (T)", 0, {}, 0},
+    {ID_TOOL_EDITTEXT, L"\xE8AC", L"Edit text: click a line to retype it (E)", 0, {}, 0},
     {ID_PREVPAGE, L"\xE76B", L"Previous page", 1, {}, 0},
     {0, nullptr, L"Page number: type one and press Enter (Ctrl+G)", 1, {}, 0},
     {ID_NEXTPAGE, L"\xE76C", L"Next page", 1, {}, 0},
@@ -3748,9 +3874,11 @@ static ToolButton g_buttons[] = {
     {ID_ZOOMOUT, L"\xE71F", L"Zoom out (Ctrl+minus)", 1, {}, 0},
     {-2, nullptr, L"Zoom: fit width, fit page or a set size", 1, {}, 0},
     {ID_ZOOMIN, L"\xE8A3", L"Zoom in (Ctrl+plus)", 1, {}, 0},
-    {ID_ROTR, L"\xE7AD", L"Rotate selected pages (Ctrl+R)", 2, {}, 0},
+    {ID_ROTL, L"\xE7AD", L"Rotate left: this page, or the pages selected in the side pane (Ctrl+Shift+R)", 2, {}, 0},
+    {ID_ROTR, L"\xE7AD", L"Rotate right: this page, or the pages selected in the side pane (Ctrl+R)", 2, {}, 0},
     {ID_INSERTFILE, L"\xE8F4", L"Insert pages from files", 2, {}, 0},
     {ID_DEL, L"\xE74D", L"Delete selected pages (Del)", 2, {}, 0},
+    {ID_OCR, L"\xE8FE", L"Read text on scanned pages (OCR), so you can search, highlight and edit them (Ctrl+Shift+O)", 2, {}, 0},
     {-1, nullptr, nullptr, 2, {}, 0},
     {-3, nullptr, nullptr, 2, {}, 0},
     {-1, nullptr, nullptr, 2, {}, 0},
@@ -3764,6 +3892,7 @@ static HWND g_tip;
 static const UINT_PTR kHoverTimer = 1;
 
 static int ButtonWidth(const ToolButton& b, int searchW) {
+    if (b.hidden) return 0;
     if (b.id == -1) return S(17);
     if (b.id == 0) return S(100);
     if (b.id == -2) return S(62);
@@ -3781,9 +3910,15 @@ static void LayoutToolbar() {
         return w;
     };
     int searchW = S(260);
+    for (auto& b : g_buttons) b.hidden = false;
+    // The search box gives way first when the window is narrow, then the buttons that are also in the menu.
+    while (searchW > S(130) && groupW(0, 0) + groupW(1, 0) + groupW(2, searchW) + S(60) > rc.right) searchW -= S(10);
+    static const int dropOrder[] = {ID_INSERTFILE, ID_DEL, ID_PRINT, ID_PREVPAGE, ID_NEXTPAGE, ID_ZOOMOUT, ID_ZOOMIN, ID_OPEN};
+    for (int id : dropOrder) {
+        if (groupW(0, 0) + groupW(1, 0) + groupW(2, searchW) + S(60) <= rc.right) break;
+        for (auto& b : g_buttons) if (b.id == id) b.hidden = true;
+    }
     int lw = groupW(0, 0), cw = groupW(1, 0);
-    // The search box gives way first when the window is narrow.
-    while (searchW > S(130) && lw + cw + groupW(2, searchW) + S(60) > rc.right) searchW -= S(10);
     int rw = groupW(2, searchW);
     int leftEnd = S(10) + lw, rightStart = rc.right - S(10) - rw;
     int cx = std::max(leftEnd + S(16), std::min<int>((rc.right - cw) / 2, rightStart - S(16) - cw));
@@ -3792,7 +3927,8 @@ static void LayoutToolbar() {
     for (auto& b : g_buttons) {
         int& x = b.align == 0 ? xl : b.align == 1 ? xc : xr;
         int w = ButtonWidth(b, searchW);
-        b.rc = {x, top, x + w, top + S(38)};
+        b.rc = b.hidden ? RECT{} : RECT{x, top, x + w, top + S(38)};
+        if (b.hidden) continue;
         if (b.id == 0) {
             g_pageBoxRect = b.rc;
             InflateRect(&g_pageBoxRect, 0, -S(3));
@@ -3812,7 +3948,7 @@ static void LayoutToolbar() {
             ti.hwnd = g_tool;
             ti.uId = i + 1;
             SendMessageW(g_tip, TTM_DELTOOLW, 0, (LPARAM)&ti);
-            if (!g_buttons[i].tip) continue;
+            if (!g_buttons[i].tip || g_buttons[i].hidden) continue;
             ti.uFlags = TTF_SUBCLASS;
             ti.rect = g_buttons[i].rc;
             ti.lpszText = (LPWSTR)g_buttons[i].tip;
@@ -3869,6 +4005,7 @@ static LRESULT CALLBACK ToolProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         Tab* t = Cur();
         for (int i = 0; i < kButtonCount; i++) {
             auto& b = g_buttons[i];
+            if (b.hidden) continue;
             if (b.id == -1) {
                 int x = (b.rc.left + b.rc.right) / 2;
                 FillSolid(buf, RECT{x, b.rc.top + S(9), x + 1, b.rc.bottom - S(9)}, g_c.border);
@@ -3896,7 +4033,9 @@ static LRESULT CALLBACK ToolProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 continue;
             }
             bool enabled = ButtonEnabled(b);
-            bool active = (b.id == ID_THUMBS && g_showThumbs) || (b.id == ID_MARKSPANE && g_showMarks);
+            bool active = (b.id == ID_THUMBS && g_showThumbs) || (b.id == ID_MARKSPANE && g_showMarks) ||
+                          (b.id == ID_TOOL_HIGHLIGHT && g_ms.tool == kHighlight) || (b.id == ID_TOOL_ADDTEXT && g_ms.tool == kAddText) ||
+                          (b.id == ID_TOOL_EDITTEXT && g_ms.tool == kEditText) || (b.id == ID_OCR && t && IsScannedPage(t, CurrentPage(t)));
             COLORREF fill = CLR_INVALID;
             if (active) fill = g_c.accentSoft;
             if (enabled && b.hover > 0.01f) fill = Mix(active ? g_c.accentSoft : g_c.surface, active ? g_c.accentSoft : g_c.hover, b.hover);
@@ -3912,6 +4051,16 @@ static LRESULT CALLBACK ToolProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 continue;
             }
             SelectObject(buf, g_iconFont);
+            if (b.id == ID_ROTL) {
+                // Rotate left: the rotate-right arrow, mirrored.
+                int oldMode = SetGraphicsMode(buf, GM_ADVANCED);
+                XFORM xf = {-1, 0, 0, 1, (FLOAT)(br.left + br.right), 0};
+                SetWorldTransform(buf, &xf);
+                DrawTextW(buf, b.glyph, -1, &br, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                ModifyWorldTransform(buf, nullptr, MWT_IDENTITY);
+                SetGraphicsMode(buf, oldMode);
+                continue;
+            }
             DrawTextW(buf, b.glyph, -1, &br, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         }
         BitBlt(hdc, 0, 0, rc.right, rc.bottom, buf, 0, 0, SRCCOPY);
@@ -3948,7 +4097,7 @@ static LRESULT CALLBACK ToolProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         int hot = -1;
         for (int i = 0; i < kButtonCount; i++)
-            if (g_buttons[i].id != -1 && g_buttons[i].id != 0 && g_buttons[i].id != -3 && PtInRect(&g_buttons[i].rc, p)) hot = i;
+            if (!g_buttons[i].hidden && g_buttons[i].id != -1 && g_buttons[i].id != 0 && g_buttons[i].id != -3 && PtInRect(&g_buttons[i].rc, p)) hot = i;
         if (hot != g_hot) {
             g_hot = hot;
             SetTimer(h, kHoverTimer, 15, nullptr);
@@ -4130,6 +4279,7 @@ static void ShowShortcuts() {
                 L"Save / Save as\tCtrl+S / Ctrl+Shift+S\n"
                 L"Undo / redo\tCtrl+Z / Ctrl+Y\n"
                 L"Rotate pages\tCtrl+R / Ctrl+Shift+R\n"
+                L"Read text on scanned pages (OCR)\tCtrl+Shift+O\n"
                 L"Duplicate pages\tCtrl+D\n"
                 L"Delete pages\tDel (in thumbnails)\n"
                 L"Select pages\tClick, Ctrl+click, Shift+click\n"
@@ -4381,6 +4531,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case ID_UNDO: if (t) { CommitNote(); UndoRedo(t, false); } break;
         case ID_REDO: if (t) { CommitNote(); UndoRedo(t, true); } break;
         case ID_ROTR: RotateSel(t, 1); break;
+        case ID_OCR: RunOcr(t); break;
         case ID_ROTL: RotateSel(t, -1); break;
         case ID_DUP: DuplicateSel(t); break;
         case ID_DEL: DeleteSel(t); break;
@@ -4409,6 +4560,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CLOSE:
+        if (g_busy) return 0;  // OCR is running; Esc stops it
         CommitNote();
         for (auto& d : g_docs) if (!ConfirmClose(d.get())) return 0;
         for (auto& d : g_docs) DropRecovery(d.get());
@@ -4477,6 +4629,8 @@ static HMENU BuildMenu() {
     AppendMenuW(pages, MF_STRING, ID_ROTR, L"Rotate &right\tCtrl+R");
     AppendMenuW(pages, MF_STRING, ID_ROTL, L"Rotate &left\tCtrl+Shift+R");
     AppendMenuW(pages, MF_STRING, ID_DEL, L"De&lete\tDel (in thumbnails)");
+    AppendMenuW(pages, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(pages, MF_STRING, ID_OCR, L"Read &text on scanned pages (OCR)\tCtrl+Shift+O");
     AppendMenuW(view, MF_STRING, ID_ZOOMIN, L"Zoom &in\tCtrl++");
     AppendMenuW(view, MF_STRING, ID_ZOOMOUT, L"Zoom &out\tCtrl+-");
     AppendMenuW(view, MF_STRING, ID_ZOOM100, L"&Actual size\tCtrl+0");
@@ -4542,6 +4696,7 @@ static HACCEL BuildAccel() {
         {FCONTROL | FVIRTKEY, 'R', ID_ROTR},
         {FCONTROL | FSHIFT | FVIRTKEY, 'R', ID_ROTL},
         {FCONTROL | FVIRTKEY, 'D', ID_DUP},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'O', ID_OCR},
         {FCONTROL | FVIRTKEY, 'A', ID_SELECTALL},
         {FCONTROL | FVIRTKEY, 'F', ID_FIND},
         {FVIRTKEY, VK_F10, ID_MENU},
@@ -4627,6 +4782,85 @@ static int RunCombine(int argc, LPWSTR* argv) {
     return ok ? 0 : 1;
 }
 
+// Command line: WorkpaperPDF.exe --ocr in.pdf out.pdf [word]  reads the text on scanned pages and saves the
+// result (used by the automated build to test OCR). Writes out.pdf.log with what it read and, when `word` is
+// given, where that word landed on page 1 in PDF points.
+static int RunOcrCommand(int argc, LPWSTR* argv) {
+    PdfInit();
+    PdfDoc doc;
+    std::wstring err;
+    FILE* fp = _wfopen((std::wstring(argv[3]) + L".log").c_str(), L"w");
+    if (!fp) return 1;
+    setvbuf(fp, nullptr, _IONBF, 0);  // keep every line even if something goes wrong part way
+    static FILE* traceFile;
+    traceFile = fp;
+    ocr::g_trace = [](const char* m) { fprintf(traceFile, "trace=%s\n", m); };
+    bool ok = doc.Open(argv[2], err);
+    fprintf(fp, "opened=%d\n", ok ? 1 : 0);
+    ocr::EngineInfo info;
+    std::thread([&] { info = ocr::QueryEngine(); }).join();
+    fprintf(fp, "engine=%d\nlanguage=%ls\nmax_side=%d\n", info.ok ? 1 : 0, info.language.c_str(), info.maxSide);
+    int words = 0;
+    if (ok && info.ok) {
+        for (int i = 0; i < doc.PageCount(); i++) {
+            FPDF_PAGE p = FPDF_LoadPage(doc.Handle(), i);
+            if (!p) continue;
+            if (ocr::NeedsOcr(p)) {
+                ocr::PageImage img;
+                std::vector<ocr::Line> lines;
+                bool read = false;
+                double angle = 0;
+                fprintf(fp, "page%d_step=render\n", i + 1);
+                if (ocr::Render(p, 300, info.maxSide > 0 ? info.maxSide : 4000, img)) {
+                    fprintf(fp, "page%d_step=recognize %dx%d\n", i + 1, img.width, img.height);
+                    std::thread([&] { read = ocr::Recognize(img, lines, err, &angle); }).join();
+                }
+                fprintf(fp, "page%d_step=layer %d lines\n", i + 1, (int)lines.size());
+                int n = read ? ocr::AddTextLayer(doc.Handle(), p, img, lines) : 0;
+                fprintf(fp, "page%d_image=%dx%d\npage%d_angle=%.2f\npage%d_words=%d\n", i + 1, img.width, img.height, i + 1, angle, i + 1, n);
+                if (!read) fprintf(fp, "page%d_error=%ls\n", i + 1, err.c_str());
+                words += n;
+            }
+            FPDF_ClosePage(p);
+        }
+        doc.RefreshSizes();
+    }
+    fprintf(fp, "words=%d\n", words);
+    bool saved = ok && words > 0 && doc.SaveTo(argv[3], err);
+    fprintf(fp, "saved=%d\n", saved ? 1 : 0);
+    if (ok && doc.PageCount() > 0) {
+        FPDF_PAGE p = FPDF_LoadPage(doc.Handle(), 0);
+        FPDF_TEXTPAGE tp = p ? FPDFText_LoadPage(p) : nullptr;
+        if (tp) {
+            int n = FPDFText_CountChars(tp);
+            std::vector<unsigned short> buf(n + 1);
+            FPDFText_GetText(tp, 0, n, buf.data());
+            std::wstring text(buf.begin(), buf.begin() + n);
+            for (auto& c : text) if (c == L'\r' || c == L'\n') c = L' ';
+            fprintf(fp, "text1=%ls\n", text.c_str());
+            if (argc >= 5) {
+                std::wstring want = argv[4];
+                FPDF_SCHHANDLE h = FPDFText_FindStart(tp, (FPDF_WIDESTRING)want.c_str(), 0, 0);
+                if (FPDFText_FindNext(h)) {
+                    int first = FPDFText_GetSchResultIndex(h), cnt = FPDFText_GetSchCount(h);
+                    double l, r, b, t, l2, r2, b2, t2;
+                    FPDFText_GetCharBox(tp, first, &l, &r, &b, &t);
+                    FPDFText_GetCharBox(tp, first + cnt - 1, &l2, &r2, &b2, &t2);
+                    fprintf(fp, "found_first=%.1f,%.1f\nfound_last=%.1f,%.1f\n", (l + r) / 2, (b + t) / 2, (l2 + r2) / 2, (b2 + t2) / 2);
+                }
+                FPDFText_FindClose(h);
+            }
+            FPDFText_ClosePage(tp);
+        }
+        if (p) FPDF_ClosePage(p);
+    }
+    if (!err.empty()) fprintf(fp, "error=%ls\n", err.c_str());
+    fclose(fp);
+    doc.Close();
+    PdfShutdown();
+    return saved ? 0 : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     g_inst = inst;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -4645,6 +4879,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         files.push_back(argv[i]);
     }
     if (argc >= 4 && wcscmp(argv[1], L"--combine") == 0) return RunCombine(argc, argv);
+    if (argc >= 4 && wcscmp(argv[1], L"--ocr") == 0) return RunOcrCommand(argc, argv);
 
     // One window for the whole app: hand files to a copy that is already running.
     HWND existing = FindWindowW(kMainClass, nullptr);

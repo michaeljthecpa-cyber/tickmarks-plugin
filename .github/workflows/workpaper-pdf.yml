@@ -44,6 +44,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "text editing tests failed" }
           build\Release\find_test.exe tests\sample-60-pages.pdf
           if ($LASTEXITCODE -ne 0) { throw "search tests failed" }
+          build\Release\ocr_test.exe
+          if ($LASTEXITCODE -ne 0) { throw "OCR text layer tests failed" }
 
       - name: Conversion check
         shell: pwsh
@@ -66,6 +68,56 @@ jobs:
           Get-Content convtest\check.txt
           # 3 images + 3 text pages + 60 PDF pages
           if (-not (Select-String -Path convtest\check.txt -Pattern '^pages=66$' -Quiet)) { throw "wrong page count after conversion" }
+
+      - name: OCR check (scanned pages)
+        shell: pwsh
+        run: |
+          # Windows' text recognition for English; Windows 11 PCs with English have it already.
+          try {
+            $cap = Get-WindowsCapability -Online -Name "Language.OCR~~~en-US~0.0.1.0"
+            Write-Host "OCR language pack: $($cap.State)"
+            if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name "Language.OCR~~~en-US~0.0.1.0" | Out-Null }
+          } catch { Write-Host "Could not check the OCR language pack: $_" }
+          Add-Type -AssemblyName System.Drawing
+          New-Item -ItemType Directory -Force ocrtest | Out-Null
+          # A fake scanned bank reconciliation: a picture of text, one straight and one skewed by 3 degrees.
+          $lines = @("Reconciliation of cash per bank statement", "Balance per bank 12,450.00", "Deposits in transit 1,200.00", "Outstanding checks 3,415.27", "Adjusted balance 10,234.73")
+          function Scan($name, $angle) {
+            $bmp = New-Object System.Drawing.Bitmap 1500, 2000
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.Clear([System.Drawing.Color]::White)
+            $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAlias
+            $g.TranslateTransform(750, 1000); $g.RotateTransform($angle); $g.TranslateTransform(-750, -1000)
+            $f = New-Object System.Drawing.Font "Arial", 40, ([System.Drawing.GraphicsUnit]::Pixel)
+            $y = 300
+            foreach ($l in $lines) { $g.DrawString($l, $f, [System.Drawing.Brushes]::Black, 150, $y); $y += 90 }
+            $bmp.Save("$PWD\ocrtest\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            Start-Process build\Release\WorkpaperPDF.exe -ArgumentList '--combine', "$PWD\ocrtest\$name.pdf", "$PWD\ocrtest\$name.png" -Wait
+            $proc = Start-Process build\Release\WorkpaperPDF.exe -ArgumentList '--ocr', "$PWD\ocrtest\$name.pdf", "$PWD\ocrtest\$name-ocr.pdf", 'Reconciliation' -Wait -PassThru
+            Write-Host "$name : --ocr exit code $($proc.ExitCode), scan PDF exists: $(Test-Path ocrtest\$name.pdf)"
+            $log = Get-Content "ocrtest\$name-ocr.pdf.log"
+            $log | ForEach-Object { Write-Host "  $_" }
+            $kv = @{}; foreach ($line in $log) { $i = $line.IndexOf('='); if ($i -gt 0) { $kv[$line.Substring(0, $i)] = $line.Substring($i + 1) } }
+            if ($kv['engine'] -ne '1') { throw "Windows text recognition is not available on the build machine" }
+            if ([int]$kv['words'] -lt 20) { throw "$name : too few words read ($($kv['words']))" }
+            foreach ($want in @("Reconciliation of cash per bank statement", "3,415.27", "10,234.73")) {
+              if (-not $kv['text1'].Contains($want)) { throw "$name : '$want' was not read" }
+            }
+            # Where the R of "Reconciliation" should be: its spot in the picture (turned with the skew), then
+            # mapped onto the page (the picture fills the page inside half-inch margins, 0.36 pt per pixel).
+            $a = $angle * [Math]::PI / 180; $dx = 169 - 750; $dy = 321 - 1000
+            $px = 750 + $dx * [Math]::Cos($a) - $dy * [Math]::Sin($a); $py = 1000 + $dx * [Math]::Sin($a) + $dy * [Math]::Cos($a)
+            $ex = 36 + $px * 0.36; $ey = 756 - $py * 0.36
+            $got = $kv['found_first'].Split(',') | ForEach-Object { [double]$_ }
+            $off = [Math]::Sqrt([Math]::Pow($got[0] - $ex, 2) + [Math]::Pow($got[1] - $ey, 2))
+            $msg = "$name : R expected at {0:N1},{1:N1}, found at {2:N1},{3:N1} ({4:N1} pt off)" -f $ex, $ey, $got[0], $got[1], $off
+            Write-Host $msg
+            "- $msg" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+            if ($off -gt 8) { throw "$name : the text layer is not lined up with the scan" }
+          }
+          "## OCR check" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          Scan 'straight' 0
+          Scan 'skewed' 3
 
       - name: Speed check
         shell: pwsh
@@ -99,6 +151,24 @@ jobs:
           Shot @('--theme', 'light', "`"$PWD\tests\sample-60-pages.pdf`"") 'screenshot.png'
           Shot @('--theme', 'dark', "`"$PWD\tests\sample-60-pages.pdf`"") 'screenshot-dark.png'
           Shot @('--theme', 'light') 'screenshot-start.png'
+          if (Test-Path ocrtest\straight.pdf) { Shot @('--theme', 'light', "`"$PWD\ocrtest\straight.pdf`"") 'screenshot-scan.png' }
+          # Read text from inside the app: Ctrl+Shift+O, then the result message.
+          if (Test-Path ocrtest\skewed.pdf) {
+            $p = Start-Process build\Release\WorkpaperPDF.exe -ArgumentList '--theme', 'light', "`"$PWD\ocrtest\skewed.pdf`"" -WindowStyle Maximized -PassThru
+            Start-Sleep -Seconds 5
+            $ws = New-Object -ComObject WScript.Shell
+            $null = $ws.AppActivate($p.Id)
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.SendKeys]::SendWait("^+o")
+            Start-Sleep -Seconds 12
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD\dist\screenshot-ocr-done.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            if ($p.HasExited) { throw "the app closed during OCR (exit code $($p.ExitCode))" }
+            Stop-Process -Id $p.Id
+            Start-Sleep -Seconds 2
+          }
 
       - name: Store screenshots (1920x1080)
         continue-on-error: true
@@ -186,5 +256,6 @@ jobs:
           $tag = "workpaper-pdf-latest"
           gh release delete $tag --yes --cleanup-tag 2>$null
           $notes = "Latest build of Workpaper PDF from branch $env:GITHUB_REF_NAME ($env:GITHUB_SHA).`n`nSpeed check:`n" + ((Get-Content speed.txt) -join "`n")
+          $scan = @(Get-ChildItem dist\screenshot-scan.png, dist\screenshot-ocr-done.png, ocrtest\skewed.pdf, ocrtest\skewed-ocr.pdf -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
           $store = @(Get-ChildItem dist\WorkpaperPDF-Store.msix, dist\store-screenshots.zip -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-          gh release create $tag dist\WorkpaperPDF-Setup.exe dist\WorkpaperPDF-portable.zip dist\screenshot.png dist\screenshot-dark.png dist\screenshot-start.png dist\screenshot-msix.png speed.txt $store --title "Workpaper PDF (latest build)" --notes $notes --target $env:GITHUB_SHA --prerelease
+          gh release create $tag dist\WorkpaperPDF-Setup.exe dist\WorkpaperPDF-portable.zip dist\screenshot.png dist\screenshot-dark.png dist\screenshot-start.png dist\screenshot-msix.png speed.txt $store $scan --title "Workpaper PDF (latest build)" --notes $notes --target $env:GITHUB_SHA --prerelease
