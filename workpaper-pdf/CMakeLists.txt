@@ -11,8 +11,9 @@ target_compile_definitions(WorkpaperPDF PRIVATE UNICODE _UNICODE NOMINMAX _CRT_S
 target_include_directories(WorkpaperPDF PRIVATE src "${PDFIUM_DIR}/include")
 target_link_libraries(WorkpaperPDF PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib" comctl32 comdlg32 shell32 gdi32 user32 advapi32 ole32 oleaut32 windowscodecs uuid msimg32 gdiplus dwmapi uxtheme windowsapp)
 target_compile_options(WorkpaperPDF PRIVATE /W3 /utf-8 /O2)
-# OCR uses Windows' built-in text recognition through C++/WinRT (headers ship with the Windows SDK).
-set_source_files_properties(src/ocr_win.cpp PROPERTIES COMPILE_OPTIONS "/bigobj;/permissive-")
+# OCR uses Windows' built-in text recognition through C++/WinRT (headers ship with the Windows SDK),
+# which wants C++20 coroutines.
+set_source_files_properties(src/ocr_win.cpp PROPERTIES COMPILE_OPTIONS "/std:c++20;/bigobj;/permissive-")
 if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION AND CMAKE_WINDOWS_KITS_10_DIR)
   target_include_directories(WorkpaperPDF PRIVATE "${CMAKE_WINDOWS_KITS_10_DIR}/Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/cppwinrt")
 endif()

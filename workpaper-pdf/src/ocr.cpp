@@ -1,4 +1,7 @@
 // OCR for scanned pages: rendering for the recogniser and the invisible text layer. See ocr.h.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "ocr.h"
 
 #include <algorithm>
