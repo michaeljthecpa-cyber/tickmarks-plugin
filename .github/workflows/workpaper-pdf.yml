@@ -94,7 +94,8 @@ jobs:
             foreach ($l in $lines) { $g.DrawString($l, $f, [System.Drawing.Brushes]::Black, 150, $y); $y += 90 }
             $bmp.Save("$PWD\ocrtest\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
             Start-Process build\Release\WorkpaperPDF.exe -ArgumentList '--combine', "$PWD\ocrtest\$name.pdf", "$PWD\ocrtest\$name.png" -Wait
-            Start-Process build\Release\WorkpaperPDF.exe -ArgumentList '--ocr', "$PWD\ocrtest\$name.pdf", "$PWD\ocrtest\$name-ocr.pdf", 'Reconciliation' -Wait
+            $proc = Start-Process build\Release\WorkpaperPDF.exe -ArgumentList '--ocr', "$PWD\ocrtest\$name.pdf", "$PWD\ocrtest\$name-ocr.pdf", 'Reconciliation' -Wait -PassThru
+            Write-Host "$name : --ocr exit code $($proc.ExitCode), scan PDF exists: $(Test-Path ocrtest\$name.pdf)"
             $log = Get-Content "ocrtest\$name-ocr.pdf.log"
             $log | ForEach-Object { Write-Host "  $_" }
             $kv = @{}; foreach ($line in $log) { $i = $line.IndexOf('='); if ($i -gt 0) { $kv[$line.Substring(0, $i)] = $line.Substring($i + 1) } }

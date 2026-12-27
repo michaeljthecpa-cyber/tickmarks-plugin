@@ -4791,7 +4791,9 @@ static int RunOcrCommand(int argc, LPWSTR* argv) {
     std::wstring err;
     FILE* fp = _wfopen((std::wstring(argv[3]) + L".log").c_str(), L"w");
     if (!fp) return 1;
+    setvbuf(fp, nullptr, _IONBF, 0);  // keep every line even if something goes wrong part way
     bool ok = doc.Open(argv[2], err);
+    fprintf(fp, "opened=%d\n", ok ? 1 : 0);
     ocr::EngineInfo info;
     std::thread([&] { info = ocr::QueryEngine(); }).join();
     fprintf(fp, "engine=%d\nlanguage=%ls\nmax_side=%d\n", info.ok ? 1 : 0, info.language.c_str(), info.maxSide);
