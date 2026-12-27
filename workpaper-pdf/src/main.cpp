@@ -4807,8 +4807,12 @@ static int RunOcrCommand(int argc, LPWSTR* argv) {
                 std::vector<ocr::Line> lines;
                 bool read = false;
                 double angle = 0;
-                if (ocr::Render(p, 300, info.maxSide > 0 ? info.maxSide : 4000, img))
+                fprintf(fp, "page%d_step=render\n", i + 1);
+                if (ocr::Render(p, 300, info.maxSide > 0 ? info.maxSide : 4000, img)) {
+                    fprintf(fp, "page%d_step=recognize %dx%d\n", i + 1, img.width, img.height);
                     std::thread([&] { read = ocr::Recognize(img, lines, err, &angle); }).join();
+                }
+                fprintf(fp, "page%d_step=layer %d lines\n", i + 1, (int)lines.size());
                 int n = read ? ocr::AddTextLayer(doc.Handle(), p, img, lines) : 0;
                 fprintf(fp, "page%d_image=%dx%d\npage%d_angle=%.2f\npage%d_words=%d\n", i + 1, img.width, img.height, i + 1, angle, i + 1, n);
                 if (!read) fprintf(fp, "page%d_error=%ls\n", i + 1, err.c_str());
